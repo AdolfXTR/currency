@@ -54,6 +54,17 @@ const getGreeting = () => {
   return "Good night";
 };
 
+type HistoryEntry = {
+  id: string;
+  from: string;
+  to: string;
+  amount: number;
+  result: number;
+  fromEmoji?: string;
+  toEmoji?: string;
+  timestamp: number;
+};
+
 function timeAgo(ts: number) {
   const s = Math.floor((Date.now() - ts) / 1000);
   if (s < 60) return `${s}s ago`;
@@ -197,7 +208,7 @@ function AnimatedNumberDisplay({ value, opacity }: { value: number; opacity: Ani
     const listener = animValue.addListener(({ value: v }) => setDisplayValue(formatAmount(v)));
     Animated.timing(animValue, { toValue: value, duration: 600, useNativeDriver: false }).start();
     return () => animValue.removeListener(listener);
-  }, [value]);
+  }, [value, animValue]);
 
   return <Animated.Text style={[styles.resultValue, { opacity }]}>{displayValue}</Animated.Text>;
 }
@@ -266,7 +277,7 @@ function HistoryScreen({
 }: {
   activeTab: TabKey;
   onTabPress: (tab: TabKey) => void;
-  history: any[];
+  history: HistoryEntry[];
   onDelete: (id: string) => void;
   onClear: () => void;
 }) {
@@ -370,10 +381,7 @@ function CurrencyConverter({ session }: { session: Session | null }) {
   const [fromCurrency, setFromCurrency] = useState("USD");
   const [toCurrency, setToCurrency] = useState("PHP");
   const [converted, setConverted] = useState<number | null>(null);
-  const [history, setHistory] = useState<Array<{
-    id: string; from: string; to: string; amount: number;
-    result: number; fromEmoji?: string; toEmoji?: string; timestamp: number;
-  }>>([]);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [activePicker, setActivePicker] = useState<"from" | "to" | null>(null);
   const [searchText, setSearchText] = useState("");
   const [toastVisible, setToastVisible] = useState(false);
@@ -413,10 +421,10 @@ function CurrencyConverter({ session }: { session: Session | null }) {
 
   useEffect(() => { loadHistory(); }, [loadHistory]);
 
-  const animateResult = () => {
+  const animateResult = useCallback(() => {
     resultOpacity.setValue(0);
     Animated.timing(resultOpacity, { toValue: 1, duration: 300, useNativeDriver: true }).start();
-  };
+  }, [resultOpacity]);
 
   const convertValue = useCallback(() => {
     const parsed = parseFloat(amount.replace(/,/g, ""));
@@ -435,7 +443,7 @@ function CurrencyConverter({ session }: { session: Session | null }) {
     const next = [entry, ...history].slice(0, 10);
     setHistory(next);
     saveHistory(next);
-  }, [amount, fromCurrency, toCurrency, history]);
+  }, [amount, fromCurrency, toCurrency, history, animateResult, saveHistory]);
 
   const clearHistory = async () => {
     setHistory([]);
@@ -478,6 +486,17 @@ function CurrencyConverter({ session }: { session: Session | null }) {
 
   if (activeTab === "rates") {
     return <RatesScreen activeTab={activeTab} onTabPress={handleTabPress} />;
+  }
+  if (activeTab === "history") {
+    return (
+      <HistoryScreen
+        activeTab={activeTab}
+        onTabPress={handleTabPress}
+        history={history}
+        onDelete={deleteHistoryItem}
+        onClear={clearHistory}
+      />
+    );
   }
   if (activeTab === "profile") {
     return <ProfileScreen session={session} activeTab={activeTab} onTabPress={handleTabPress} onLogout={handleLogout} />;
