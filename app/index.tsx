@@ -34,10 +34,12 @@ const currencyOptions = [
   { code: "CNY", name: "Chinese Yuan", emoji: "🇨🇳", symbol: "¥" },
 ];
 
-const RATES: Record<string, number> = {
-  USD: 1, PHP: 56.5, EUR: 0.92, GBP: 0.79, JPY: 149.5,
-  CAD: 1.36, AUD: 1.53, CHF: 0.9, SGD: 1.34, CNY: 7.24,
-};
+// Live exchange rates (base USD). Keyless endpoint from exchangerate-api.com.
+const RATES_API_URL = "https://open.er-api.com/v6/latest/USD";
+const RATES_CACHE_KEY = "rates_cache_v1";
+const SUPPORTED_CODES = currencyOptions.map((c) => c.code);
+
+type RatesData = { rates: Record<string, number>; updatedAt: number };
 
 const SUPABASE_URL = "https://sqfinywgyznekwusrkpd.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_j_W79xTY8X2LYWIp8q_JGw_sStvTG3b";
@@ -73,6 +75,59 @@ function timeAgo(ts: number) {
   const h = Math.floor(m / 60);
   if (h < 24) return `${h}h ago`;
   return `${Math.floor(h / 24)}d ago`;
+}
+
+async function fetchRates(): Promise<RatesData> {
+  const res = await fetch(RATES_API_URL);
+  if (!res.ok) throw new Error(`Rates request failed (${res.status})`);
+  const json = await res.json();
+  if (json?.result !== "success" || !json?.rates) throw new Error("Invalid rates response");
+  const rates: Record<string, number> = {};
+  for (const code of SUPPORTED_CODES) {
+    const value = json.rates[code];
+    if (typeof value !== "number") throw new Error(`Missing rate for ${code}`);
+    rates[code] = value;
+  }
+  const updatedAt =
+    typeof json.time_last_update_unix === "number" ? json.time_last_update_unix * 1000 : Date.now();
+  return { rates, updatedAt };
+}
+
+function useRates() {
+  const [rates, setRates] = useState<Record<string, number> | null>(null);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await fetchRates();
+      setRates(data.rates);
+      setUpdatedAt(data.updatedAt);
+      try { await AsyncStorage.setItem(RATES_CACHE_KEY, JSON.stringify(data)); } catch {}
+    } catch {
+      let cached: RatesData | null = null;
+      try {
+        const raw = await AsyncStorage.getItem(RATES_CACHE_KEY);
+        if (raw) cached = JSON.parse(raw);
+      } catch {}
+      if (cached) {
+        setRates(cached.rates);
+        setUpdatedAt(cached.updatedAt);
+        setError("Couldn't refresh \u2014 showing saved rates");
+      } else {
+        setError("Couldn't load exchange rates");
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  return { rates, updatedAt, loading, error, refresh };
 }
 
 // ======= Auth Screen =======
@@ -242,30 +297,46 @@ function BottomTabBar({ activeTab, onPress }: { activeTab: TabKey; onPress: (tab
 }
 
 // ======= Rates Screen =======
-function RatesScreen({ activeTab, onTabPress }: { activeTab: TabKey; onTabPress: (tab: TabKey) => void }) {
+function RatesScreen({
+  activeTab, onTabPress, rates, updatedAt, loading,
+}: {
+  activeTab: TabKey;
+  onTabPress: (tab: TabKey) => void;
+  rates: Record<string, number> | null;
+  updatedAt: number | null;
+  loading: boolean;
+}) {
   return (
     <View style={styles.screen}>
       <View style={styles.header}>
         <Text style={styles.brand}>Exchange Rates</Text>
       </View>
-      <Text style={styles.ratesSubtitle}>All rates relative to 1 USD</Text>
-      <FlatList
-        data={currencyOptions}
-        keyExtractor={(i) => i.code}
-        style={{ flex: 1 }}
-        renderItem={({ item }) => (
-          <View style={styles.rateItem}>
-            <View style={styles.rateLeft}>
-              <Text style={styles.rateEmoji}>{item.emoji}</Text>
-              <View>
-                <Text style={styles.rateCode}>{item.code}</Text>
-                <Text style={styles.rateName}>{item.name}</Text>
+      <Text style={styles.ratesSubtitle}>
+        {updatedAt ? `All rates relative to 1 USD · Updated ${timeAgo(updatedAt)}` : "All rates relative to 1 USD"}
+      </Text>
+      {!rates && loading ? (
+        <View style={styles.loadingView}>
+          <ActivityIndicator size="large" color="#1A1A1A" />
+        </View>
+      ) : (
+        <FlatList
+          data={currencyOptions}
+          keyExtractor={(i) => i.code}
+          style={{ flex: 1 }}
+          renderItem={({ item }) => (
+            <View style={styles.rateItem}>
+              <View style={styles.rateLeft}>
+                <Text style={styles.rateEmoji}>{item.emoji}</Text>
+                <View>
+                  <Text style={styles.rateCode}>{item.code}</Text>
+                  <Text style={styles.rateName}>{item.name}</Text>
+                </View>
               </View>
+              <Text style={styles.rateValue}>{rates ? formatAmount(rates[item.code]) : "—"}</Text>
             </View>
-            <Text style={styles.rateValue}>{formatAmount(RATES[item.code])}</Text>
-          </View>
-        )}
-      />
+          )}
+        />
+      )}
       <BottomTabBar activeTab={activeTab} onPress={onTabPress} />
     </View>
   );
@@ -388,6 +459,14 @@ function CurrencyConverter({ session }: { session: Session | null }) {
   const [toastMessage, setToastMessage] = useState("");
   const [activeTab, setActiveTab] = useState<TabKey>("home");
 
+  const {
+    rates,
+    updatedAt: ratesUpdatedAt,
+    loading: ratesLoading,
+    error: ratesError,
+    refresh: refreshRates,
+  } = useRates();
+
   const resultOpacity = useRef(new Animated.Value(1)).current;
   const swapRotation = useRef(new Animated.Value(0)).current;
   const buttonScale = useRef(new Animated.Value(1)).current;
@@ -427,10 +506,11 @@ function CurrencyConverter({ session }: { session: Session | null }) {
   }, [resultOpacity]);
 
   const convertValue = useCallback(() => {
+    if (!rates) return;
     const parsed = parseFloat(amount.replace(/,/g, ""));
     if (Number.isNaN(parsed) || parsed <= 0) { setConverted(0); animateResult(); return; }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    const result = (parsed / RATES[fromCurrency]) * RATES[toCurrency];
+    const result = (parsed / rates[fromCurrency]) * rates[toCurrency];
     setConverted(result);
     animateResult();
     const entry = {
@@ -443,7 +523,7 @@ function CurrencyConverter({ session }: { session: Session | null }) {
     const next = [entry, ...history].slice(0, 10);
     setHistory(next);
     saveHistory(next);
-  }, [amount, fromCurrency, toCurrency, history, animateResult, saveHistory]);
+  }, [amount, fromCurrency, toCurrency, history, animateResult, saveHistory, rates]);
 
   const clearHistory = async () => {
     setHistory([]);
@@ -481,11 +561,21 @@ function CurrencyConverter({ session }: { session: Session | null }) {
 
   const fromSymbol = currencyOptions.find((c) => c.code === fromCurrency)?.symbol ?? "";
   const toSymbol = currencyOptions.find((c) => c.code === toCurrency)?.symbol ?? "";
-  const rateText = `1 ${fromCurrency} = ${formatAmount(RATES[toCurrency] / RATES[fromCurrency])} ${toCurrency}`;
+  const rateText = rates
+    ? `1 ${fromCurrency} = ${formatAmount(rates[toCurrency] / rates[fromCurrency])} ${toCurrency}`
+    : ratesError ?? "Fetching latest rate…";
   const rotation = swapRotation.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] });
 
   if (activeTab === "rates") {
-    return <RatesScreen activeTab={activeTab} onTabPress={handleTabPress} />;
+    return (
+      <RatesScreen
+        activeTab={activeTab}
+        onTabPress={handleTabPress}
+        rates={rates}
+        updatedAt={ratesUpdatedAt}
+        loading={ratesLoading}
+      />
+    );
   }
   if (activeTab === "history") {
     return (
@@ -521,13 +611,23 @@ function CurrencyConverter({ session }: { session: Session | null }) {
         </View>
       </View>
 
-      {/* Ticker */}
+      {/* Rates status */}
       <View style={styles.tickerBar}>
-        <View style={styles.liveDot} />
-        <Text style={styles.tickerText}>Live rates · Updated just now</Text>
-        <View style={styles.liveBadge}>
-          <Text style={styles.liveBadgeText}>LIVE</Text>
-        </View>
+        <View style={[styles.liveDot, ratesError ? styles.liveDotError : null]} />
+        <Text style={styles.tickerText} numberOfLines={1}>
+          {ratesLoading
+            ? "Updating rates…"
+            : ratesError
+              ? ratesError
+              : ratesUpdatedAt
+                ? `Rates updated ${timeAgo(ratesUpdatedAt)}`
+                : "Rates unavailable"}
+        </Text>
+        <Pressable onPress={refreshRates} style={styles.refreshBtn} disabled={ratesLoading} hitSlop={8}>
+          {ratesLoading
+            ? <ActivityIndicator size="small" color="#1A1A1A" />
+            : <Ionicons name="refresh" size={16} color="#1A1A1A" />}
+        </Pressable>
       </View>
 
       <ScrollView showsVerticalScrollIndicator={false} style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 100 }}>
@@ -578,12 +678,13 @@ function CurrencyConverter({ session }: { session: Session | null }) {
         {/* Convert button */}
         <Animated.View style={{ transform: [{ scale: buttonScale }] }}>
           <Pressable
-            style={styles.convertBtn}
+            style={[styles.convertBtn, !rates && styles.convertBtnDisabled]}
             onPress={convertValue}
+            disabled={!rates}
             onPressIn={() => Animated.spring(buttonScale, { toValue: 0.96, useNativeDriver: true }).start()}
             onPressOut={() => Animated.spring(buttonScale, { toValue: 1, friction: 4, useNativeDriver: true }).start()}
           >
-            <Text style={styles.convertBtnText}>Convert Now</Text>
+            <Text style={styles.convertBtnText}>{rates ? "Convert Now" : "Loading rates…"}</Text>
           </Pressable>
         </Animated.View>
 
@@ -760,9 +861,9 @@ const styles = StyleSheet.create({
   avatarText: { color: "#FFFFFF", fontSize: 16, fontWeight: "800" },
   tickerBar: { flexDirection: "row", alignItems: "center", backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#E5E5E5", borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8, marginBottom: 14 },
   liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: "#166534", marginRight: 8 },
+  liveDotError: { backgroundColor: "#E53E3E" },
   tickerText: { color: "#888888", fontSize: 12, flex: 1 },
-  liveBadge: { backgroundColor: "rgba(22,101,52,0.1)", borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3 },
-  liveBadgeText: { color: "#166534", fontSize: 10, fontWeight: "800" },
+  refreshBtn: { width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center" },
   sendCard: { backgroundColor: "#FFFFFF", borderRadius: 24, borderWidth: 1, borderColor: "#E5E5E5", padding: 22, marginBottom: 14, shadowColor: "#000", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.04, shadowRadius: 12, elevation: 3 },
   sectionLabel: { color: "#AAAAAA", fontSize: 10, letterSpacing: 1.5, textTransform: "uppercase", marginBottom: 10, fontWeight: "700" },
   amountRow: { flexDirection: "row", alignItems: "flex-end", marginBottom: 4 },
@@ -779,6 +880,7 @@ const styles = StyleSheet.create({
   swapButton: { width: 48, height: 48, borderRadius: 24, backgroundColor: "#1A1A1A", alignItems: "center", justifyContent: "center" },
   swapHit: { width: "100%", height: "100%", alignItems: "center", justifyContent: "center" },
   convertBtn: { backgroundColor: "#1A1A1A", borderRadius: 30, paddingVertical: 18, alignItems: "center", marginBottom: 14 },
+  convertBtnDisabled: { opacity: 0.5 },
   convertBtnText: { color: "#FFFFFF", fontSize: 16, fontWeight: "800" },
   resultCard: { backgroundColor: "#FFFFFF", borderRadius: 24, borderWidth: 1.5, borderColor: "#1A1A1A", padding: 22, marginBottom: 14 },
   resultLabel: { color: "#AAAAAA", fontSize: 10, letterSpacing: 1.5, textTransform: "uppercase", marginBottom: 10, fontWeight: "700" },
